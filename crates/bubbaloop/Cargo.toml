@@ -107,6 +107,13 @@ aws-smithy-http-client = { version = "1", default-features = false, features = [
 aws-smithy-types = { version = "1", optional = true }
 aws-smithy-runtime-api = { version = "1", optional = true }
 
+# Storage: LanceDB index (spec §12 "post-process into LanceDB"), behind the
+# optional `lancedb` feature. Heavy tree (Arrow + DataFusion + Lance); default
+# builds stay lean. Arrow is pinned to lancedb 0.31's requirement (^58).
+lancedb = { version = "0.31", optional = true }
+arrow-array = { version = "58", optional = true }
+arrow-schema = { version = "58", optional = true }
+
 # TUI for agent chat REPL
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
@@ -130,6 +137,8 @@ s3 = [
     "dep:aws-smithy-types",
     "dep:aws-smithy-runtime-api",
 ]
+# LanceDB derived index + `storage ingest`/`storage query` (spec §12).
+lancedb = ["dep:lancedb", "dep:arrow-array", "dep:arrow-schema"]
 test-harness = ["rmcp/client"]
 
 [dev-dependencies]

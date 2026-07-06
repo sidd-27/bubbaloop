@@ -83,7 +83,9 @@ pub fn required_tier(tool_name: &str) -> Tier {
         | "storage_profile_show"
         // Storage observability over Zenoh / replay status — read-only, viewer.
         | "storage_topics_list"
-        | "storage_replay_status" => Tier::Viewer,
+        | "storage_replay_status"
+        // LanceDB index query (post-spec ingestion layer) — read-only, viewer.
+        | "storage_query" => Tier::Viewer,
 
         // Operator tools (day-to-day operations)
         "node_start"
@@ -109,7 +111,10 @@ pub fn required_tier(tool_name: &str) -> Tier {
         | "storage_profile_create"
         | "storage_profile_rm"
         | "storage_replay_start"
-        | "storage_replay_stop" => Tier::Operator,
+        | "storage_replay_stop"
+        // LanceDB index build (post-spec ingestion layer) — mutates the derived
+        // index, operator tier.
+        | "storage_ingest" => Tier::Operator,
 
         // Admin tools (system modification)
         "node_install"
@@ -194,6 +199,8 @@ mod tests {
             ("storage_replay_stop", Tier::Operator),
             ("storage_configure", Tier::Admin),
             ("storage_rm", Tier::Admin),
+            ("storage_ingest", Tier::Operator),
+            ("storage_query", Tier::Viewer),
         ];
         for (name, tier) in expected {
             assert_eq!(required_tier(name), tier, "tool {name}");

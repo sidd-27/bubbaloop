@@ -52,6 +52,8 @@ pub(crate) const STORAGE_WRITE_TOOLS: &[&str] = &[
     "storage_replay_start",
     "storage_replay_stop",
     "storage_replay_status",
+    "storage_ingest",
+    "storage_query",
 ];
 
 // ---------------------------------------------------------------------------
@@ -856,6 +858,155 @@ impl<P: PlatformOperations> BubbaLoopMcpServer<P> {
             None => Ok(ok_json(&self.replay_sessions.all_json())),
         }
     }
+
+    #[tool(
+        name = "storage_ingest",
+        description = "Post-process recordings into the LanceDB index: decode camera/detection/embedding channels into queryable tables. Idempotent — already-indexed chunks (by sha256) are skipped, so re-running is a no-op and streaming appends are picked up. Pass `name` for one recording or `all=true` for every local recording; returns per-recording counts. Operator tier. Requires the `lancedb` build feature.",
+        annotations(
+            title = "Ingest recordings into index",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn storage_ingest(
+        &self,
+        Parameters(req): Parameters<StorageIngestRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        log::info!(
+            "[MCP] tool=storage_ingest name={:?} all={}",
+            req.name,
+            req.all
+        );
+        #[cfg(feature = "lancedb")]
+        {
+            use crate::storage::{ingest, recording_dir, recordings_dir};
+            let index_dir = match ingest::default_index_dir() {
+                Ok(d) => d,
+                Err(e) => return Ok(err_text(format!("index dir: {e}"))),
+            };
+            if req.all {
+                let root = match recordings_dir() {
+                    Ok(d) => d,
+                    Err(e) => return Ok(err_text(format!("recordings dir: {e}"))),
+                };
+                match ingest::ingest_all(&index_dir, &root).await {
+                    Ok(s) => Ok(ok_json(&s)),
+                    Err(e) => Ok(err_text(format!("ingest failed: {e}"))),
+                }
+            } else {
+                let Some(name) = req.name.clone() else {
+                    return Ok(err_text("provide `name` or set `all=true`"));
+                };
+                let dir = match recording_dir(&name) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(err_text(format!("invalid recording name: {e}"))),
+                };
+                let rec = match manifest::load_dir(&dir) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(err_text(format!("load manifest: {e}"))),
+                };
+                match ingest::ingest_recording(&index_dir, &dir, &rec).await {
+                    Ok(s) => Ok(ok_json(&s)),
+                    Err(e) => Ok(err_text(format!("ingest failed: {e}"))),
+                }
+            }
+        }
+        #[cfg(not(feature = "lancedb"))]
+        {
+            let _ = req;
+            Ok(err_text(
+                "storage_ingest requires the `lancedb` build feature (rebuild with --features lancedb)",
+            ))
+        }
+    }
+
+    #[tool(
+        name = "storage_query",
+        description = "Query the LanceDB index. Detection filters: `label` (exact, e.g. person), `recording`, `since_ns`. Or set `vector` for nearest-neighbour embedding search. `limit` caps rows (default 100). Read-only; a missing index yields an empty result. Viewer tier. Requires the `lancedb` build feature.",
+        annotations(
+            title = "Query index",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn storage_query(
+        &self,
+        Parameters(req): Parameters<StorageQueryRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        log::info!("[MCP] tool=storage_query");
+        #[cfg(feature = "lancedb")]
+        {
+            use crate::storage::ingest;
+            let index_dir = match ingest::default_index_dir() {
+                Ok(d) => d,
+                Err(e) => return Ok(err_text(format!("index dir: {e}"))),
+            };
+            let limit = req.limit.unwrap_or(100) as usize;
+            if let Some(vec) = req.vector {
+                match ingest::vector_search(&index_dir, vec, limit).await {
+                    Ok(hits) => Ok(ok_json(&serde_json::json!({ "vector_search": hits }))),
+                    Err(e) => Ok(err_text(format!("query failed: {e}"))),
+                }
+            } else {
+                let spec = ingest::QuerySpec {
+                    label: req.label,
+                    recording: req.recording,
+                    since_ns: req.since_ns,
+                    limit,
+                };
+                match ingest::query_detections(&index_dir, &spec).await {
+                    Ok(j) => Ok(ok_json(&j)),
+                    Err(e) => Ok(err_text(format!("query failed: {e}"))),
+                }
+            }
+        }
+        #[cfg(not(feature = "lancedb"))]
+        {
+            let _ = req;
+            Ok(err_text(
+                "storage_query requires the `lancedb` build feature (rebuild with --features lancedb)",
+            ))
+        }
+    }
+}
+
+/// `storage_ingest` parameters.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct StorageIngestRequest {
+    /// Recording name to ingest (omit when `all` is true).
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    /// Ingest every local recording instead of a single named one.
+    #[serde(default)]
+    pub(crate) all: bool,
+}
+
+/// `storage_query` parameters.
+#[derive(Deserialize, JsonSchema, Default)]
+// Read only by the `lancedb`-gated tool body; the tool is always registered (for
+// §6.1 parity) but without the feature it returns a rebuild hint, leaving these unread.
+#[cfg_attr(not(feature = "lancedb"), allow(dead_code))]
+pub(crate) struct StorageQueryRequest {
+    /// Match a detection label exactly (e.g. `person`).
+    #[serde(default)]
+    label: Option<String>,
+    /// Restrict to one recording.
+    #[serde(default)]
+    recording: Option<String>,
+    /// Only detections at/after this publish time (nanoseconds).
+    #[serde(default)]
+    since_ns: Option<i64>,
+    /// Maximum rows to return (default 100).
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Nearest-neighbour vector search query (takes precedence over the detection
+    /// filters when present).
+    #[serde(default)]
+    vector: Option<Vec<f32>>,
 }
 
 #[cfg(test)]
@@ -937,6 +1088,8 @@ mod tests {
             ("profile rm", "storage_profile_rm"),
             ("configure", "storage_configure"),
             ("topics", "storage_topics_list"),
+            ("ingest", "storage_ingest"),
+            ("query", "storage_query"),
         ];
         for (verb, tool) in cli_to_mcp {
             assert!(

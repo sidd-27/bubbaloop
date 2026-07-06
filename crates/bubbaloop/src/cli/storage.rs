@@ -67,6 +67,8 @@ enum StorageAction {
     Profile(ProfileCommand),
     Configure(ConfigureArgs),
     Topics(TopicsArgs),
+    Ingest(IngestArgs),
+    Query(QueryArgs),
 }
 
 /// List recordings.
@@ -197,8 +199,144 @@ impl StorageCommand {
             StorageAction::Profile(c) => run_profile(c),
             StorageAction::Configure(a) => run_configure(a),
             StorageAction::Topics(a) => run_topics(a).await,
+            StorageAction::Ingest(a) => run_ingest(a).await,
+            StorageAction::Query(a) => run_query(a).await,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// ingest / query  (LanceDB derived index, post-spec layer — `lancedb` feature)
+// ---------------------------------------------------------------------------
+
+/// Post-process recordings into the LanceDB index. Idempotent — safe to re-run;
+/// only new chunks are indexed.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "ingest")]
+// Fields are only read by the `lancedb`-gated handler; without the feature the
+// verb still parses (and errors with a rebuild hint), so the fields are unread.
+#[cfg_attr(not(feature = "lancedb"), allow(dead_code))]
+struct IngestArgs {
+    /// ingest every local recording (instead of a single named one)
+    #[argh(switch)]
+    all: bool,
+    /// recording name to ingest (omit when using --all)
+    #[argh(positional)]
+    name: Option<String>,
+}
+
+/// Query the LanceDB index: detections by label/recording/time, or vector search.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "query")]
+#[cfg_attr(not(feature = "lancedb"), allow(dead_code))]
+struct QueryArgs {
+    /// match a detection label exactly (e.g. person)
+    #[argh(option)]
+    label: Option<String>,
+    /// restrict to one recording
+    #[argh(option)]
+    recording: Option<String>,
+    /// only detections at/after this publish time (nanoseconds)
+    #[argh(option)]
+    since_ns: Option<i64>,
+    /// maximum rows to return (default 100)
+    #[argh(option, default = "100")]
+    limit: usize,
+    /// nearest-neighbour vector search: a comma-separated f32 query vector
+    /// (takes precedence over the detection filters)
+    #[argh(option)]
+    vector: Option<String>,
+}
+
+#[cfg(feature = "lancedb")]
+async fn run_ingest(args: IngestArgs) -> Result<()> {
+    use crate::storage::ingest;
+    let index_dir = ingest::default_index_dir()?;
+    if args.all {
+        let root = storage::recordings_dir()?;
+        let summaries = ingest::ingest_all(&index_dir, &root).await?;
+        for s in &summaries {
+            log::info!(
+                "ingested {}: +{} chunks ({} skipped) — {} frames, {} detections, {} embeddings",
+                s.recording,
+                s.chunks_ingested,
+                s.chunks_skipped,
+                s.frames,
+                s.detections,
+                s.embeddings
+            );
+        }
+        log::info!("ingest complete: {} recording(s)", summaries.len());
+    } else {
+        let name = args
+            .name
+            .ok_or_else(|| anyhow::anyhow!("provide a recording name, or use --all"))?;
+        let dir = storage::recording_dir(&name)?;
+        let rec = manifest::load_dir(&dir)?;
+        let s = ingest::ingest_recording(&index_dir, &dir, &rec).await?;
+        log::info!(
+            "ingested {}: +{} chunks ({} skipped) — {} frames, {} detections, {} embeddings{}",
+            s.recording,
+            s.chunks_ingested,
+            s.chunks_skipped,
+            s.frames,
+            s.detections,
+            s.embeddings,
+            if s.embeddings_dim_skipped > 0 {
+                format!(
+                    " ({} embeddings dropped: dim mismatch)",
+                    s.embeddings_dim_skipped
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "lancedb"))]
+async fn run_ingest(_args: IngestArgs) -> Result<()> {
+    bail!("`storage ingest` requires the `lancedb` feature — rebuild with `--features lancedb`")
+}
+
+#[cfg(feature = "lancedb")]
+async fn run_query(args: QueryArgs) -> Result<()> {
+    use crate::storage::ingest;
+    let index_dir = ingest::default_index_dir()?;
+    let out = if let Some(vec_str) = args.vector {
+        let vector = parse_f32_vector(&vec_str)?;
+        let hits = ingest::vector_search(&index_dir, vector, args.limit).await?;
+        serde_json::json!({ "vector_search": hits })
+    } else {
+        let spec = ingest::QuerySpec {
+            label: args.label,
+            recording: args.recording,
+            since_ns: args.since_ns,
+            limit: args.limit,
+        };
+        ingest::query_detections(&index_dir, &spec).await?
+    };
+    log::info!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+#[cfg(not(feature = "lancedb"))]
+async fn run_query(_args: QueryArgs) -> Result<()> {
+    bail!("`storage query` requires the `lancedb` feature — rebuild with `--features lancedb`")
+}
+
+/// Parse a comma-separated list of floats into a query vector.
+#[cfg(feature = "lancedb")]
+fn parse_f32_vector(s: &str) -> Result<Vec<f32>> {
+    s.split(',')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.parse::<f32>()
+                .map_err(|e| anyhow::anyhow!("bad vector element {p:?}: {e}"))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
