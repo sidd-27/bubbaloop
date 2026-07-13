@@ -1,6 +1,6 @@
 //! The ingest driver and query surface (LanceDB-backed; `lancedb` feature only).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{
@@ -10,19 +10,25 @@ use arrow_array::{
 use arrow_schema::DataType;
 use futures::TryStreamExt;
 use lancedb::connect;
-use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::query::{ExecutableQuery, QueryBase, Select};
 
 use super::decode::{self, ChannelClass};
 use super::schema as sch;
-use crate::storage::manifest;
 use crate::storage::recording::Recording;
-use crate::storage::ring_buffer::{META_ZENOH_ENCODING, META_ZENOH_TOPIC};
+use crate::storage::replay::{self, ReplayMessage};
+use crate::storage::{manifest, validate_recording_name};
 
 const T_RECORDINGS: &str = "recordings";
 const T_FRAMES: &str = "frames";
 const T_DETECTIONS: &str = "detections";
-const T_EMBEDDINGS: &str = "embeddings";
 const T_INGEST_STATE: &str = "ingest_state";
+/// Embeddings live in one table per vector dimension (`embeddings_{dim}`), so
+/// models with different dims coexist instead of the first one winning.
+const T_EMBEDDINGS_PREFIX: &str = "embeddings_";
+
+fn embeddings_table(dim: i32) -> String {
+    format!("{T_EMBEDDINGS_PREFIX}{dim}")
+}
 
 /// Errors surfaced by ingestion and querying.
 #[derive(Debug, thiserror::Error)]
@@ -37,8 +43,8 @@ pub enum IngestError {
     Lance(String),
     #[error("unsafe recording/label value (contains control or quote chars): {0:?}")]
     UnsafeValue(String),
-    #[error("query vector has dimension {got}, index embeddings are dimension {want}")]
-    VectorDim { got: usize, want: usize },
+    #[error("invalid recording name {0:?}")]
+    InvalidName(String),
 }
 
 type Result<T> = std::result::Result<T, IngestError>;
@@ -57,16 +63,15 @@ pub struct IngestSummary {
     pub frames: u64,
     pub detections: u64,
     pub embeddings: u64,
-    /// Embeddings dropped because their dimension didn't match the table's.
-    pub embeddings_dim_skipped: u64,
 }
 
-/// Current wall clock in nanoseconds since the Unix epoch.
+/// Current wall clock in nanoseconds since the Unix epoch (saturating).
 fn now_ns() -> i64 {
-    std::time::SystemTime::now()
+    let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    sch::ns(ns.min(u64::MAX as u128) as u64)
 }
 
 /// Reject values that could break out of a LanceDB filter string. Recording names
@@ -88,12 +93,18 @@ fn sql_str(s: &str) -> String {
 // ---- ingest ----------------------------------------------------------------
 
 /// Ingest every recording under `recordings_root` into the index at `index_dir`.
+/// Connects once for the whole batch. A recording that fails is logged and
+/// skipped — one corrupt recording never blocks the rest of the fleet — and the
+/// returned summaries cover the recordings that succeeded.
 pub async fn ingest_all(index_dir: &Path, recordings_root: &Path) -> Result<Vec<IngestSummary>> {
-    let mut out = Vec::new();
+    let db = open_index(index_dir).await?;
+    let mut tables = table_set(&db).await?;
+
     let entries = std::fs::read_dir(recordings_root).map_err(|e| IngestError::Io {
         path: recordings_root.display().to_string(),
         detail: e.to_string(),
     })?;
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
@@ -103,9 +114,37 @@ pub async fn ingest_all(index_dir: &Path, recordings_root: &Path) -> Result<Vec<
             Ok(r) => r,
             Err(_) => continue, // not a recording directory
         };
-        out.push(ingest_recording(index_dir, &dir, &rec).await?);
+        match ingest_recording_into(&db, &mut tables, &dir, &rec).await {
+            Ok(summary) => out.push(summary),
+            Err(e) => {
+                log::warn!("[storage ingest] skipping {}: {e}", dir.display());
+            }
+        }
     }
     Ok(out)
+}
+
+/// Open (creating the dir if needed) a LanceDB connection to the index.
+async fn open_index(index_dir: &Path) -> Result<lancedb::Connection> {
+    std::fs::create_dir_all(index_dir).map_err(|e| IngestError::Io {
+        path: index_dir.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    connect(&index_dir.to_string_lossy())
+        .execute()
+        .await
+        .map_err(lance)
+}
+
+/// The set of table names currently in the index.
+async fn table_set(db: &lancedb::Connection) -> Result<BTreeSet<String>> {
+    Ok(db
+        .table_names()
+        .execute()
+        .await
+        .map_err(lance)?
+        .into_iter()
+        .collect())
 }
 
 /// Ingest one recording. Idempotent: chunks whose `sha256` already appears in
@@ -116,44 +155,39 @@ pub async fn ingest_recording(
     recording_dir: &Path,
     rec: &Recording,
 ) -> Result<IngestSummary> {
+    let db = open_index(index_dir).await?;
+    let mut tables = table_set(&db).await?;
+    ingest_recording_into(&db, &mut tables, recording_dir, rec).await
+}
+
+/// Core ingest over an already-open connection + table set (so `ingest_all`
+/// connects and lists tables once for the whole batch).
+async fn ingest_recording_into(
+    db: &lancedb::Connection,
+    tables: &mut BTreeSet<String>,
+    recording_dir: &Path,
+    rec: &Recording,
+) -> Result<IngestSummary> {
+    // The name is both a filter-string literal and the index keyspace key, so it
+    // must pass the same validation every other storage path enforces (not just
+    // the quote/control reject) — a manifest name that diverges from its on-disk
+    // recording dir would create a keyspace `query --recording <dir>` can't reach.
+    validate_recording_name(&rec.name).map_err(|_| IngestError::InvalidName(rec.name.clone()))?;
     safe_literal(&rec.name)?;
-    std::fs::create_dir_all(index_dir).map_err(|e| IngestError::Io {
-        path: index_dir.display().to_string(),
-        detail: e.to_string(),
-    })?;
-    let db = connect(&index_dir.to_string_lossy())
-        .execute()
-        .await
-        .map_err(lance)?;
-    let mut tables: BTreeSet<String> = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(lance)?
-        .into_iter()
-        .collect();
 
     let mut summary = IngestSummary {
         recording: rec.name.clone(),
         ..Default::default()
     };
-
-    // Which chunks of this recording are already indexed?
-    let already = ingested_shas(&db, &tables, &rec.name).await?;
-
-    // Catalog row: upsert once per ingest call (cheap; keeps `list` fresh even if
-    // no new chunks). Only (re)written when there is at least one new chunk, to
-    // keep a pure no-op re-ingest from appending duplicate catalog rows.
+    let already = ingested_shas(db, tables, &rec.name).await?;
     let chunks_dir = recording_dir.join("chunks");
-    let mut wrote_any = false;
 
     for chunk in &rec.chunks {
         if already.contains(&chunk.sha256) {
             summary.chunks_skipped += 1;
             continue;
         }
-        let path = chunks_dir.join(&chunk.name);
-        let messages = read_chunk_messages(&path)?;
+        let messages = read_chunk_messages(&chunks_dir.join(&chunk.name))?;
 
         let mut frames: Vec<sch::FrameContext> = Vec::new();
         let mut dets: Vec<sch::DetectionContext> = Vec::new();
@@ -169,6 +203,7 @@ pub async fn ingest_recording(
                             publish_time_ns: m.publish_time_ns,
                             log_time_ns: m.log_time_ns,
                             chunk_name: &chunk.name,
+                            chunk_sha256: &chunk.sha256,
                             frame: f,
                         });
                     }
@@ -181,6 +216,7 @@ pub async fn ingest_recording(
                                 topic: &m.topic,
                                 publish_time_ns: m.publish_time_ns,
                                 log_time_ns: m.log_time_ns,
+                                chunk_sha256: &chunk.sha256,
                                 det: d,
                             });
                         }
@@ -192,6 +228,7 @@ pub async fn ingest_recording(
                             recording: &rec.name,
                             topic: &m.topic,
                             publish_time_ns: m.publish_time_ns,
+                            chunk_sha256: &chunk.sha256,
                             emb: e,
                         });
                     }
@@ -200,30 +237,33 @@ pub async fn ingest_recording(
             }
         }
 
+        // Idempotency guard: before writing, delete any rows a prior *partial*
+        // (crashed) ingest of THIS chunk left behind, so re-processing can never
+        // duplicate. On a normal first ingest the filter matches nothing.
+        delete_chunk_rows(db, tables, &rec.name, &chunk.sha256).await?;
+
         let mut rows_written: i64 = 0;
         if !frames.is_empty() {
-            upsert(&db, &mut tables, T_FRAMES, sch::frames_batch(&frames)).await?;
+            upsert(db, tables, T_FRAMES, sch::frames_batch(&frames)).await?;
             summary.frames += frames.len() as u64;
             rows_written += frames.len() as i64;
         }
         if !dets.is_empty() {
-            upsert(&db, &mut tables, T_DETECTIONS, sch::detections_batch(&dets)).await?;
+            upsert(db, tables, T_DETECTIONS, sch::detections_batch(&dets)).await?;
             summary.detections += dets.len() as u64;
             rows_written += dets.len() as i64;
         }
         if !embs.is_empty() {
-            let (written, skipped) = write_embeddings(&db, &mut tables, &embs).await?;
+            let written = write_embeddings(db, tables, &embs).await?;
             summary.embeddings += written;
-            summary.embeddings_dim_skipped += skipped;
             rows_written += written as i64;
         }
 
-        // Commit this chunk's idempotency marker LAST, so a crash mid-chunk just
-        // re-ingests it next time (rebuildable index — duplicates in that narrow
-        // window are acceptable and clear on a full re-ingest).
+        // Commit the idempotency marker LAST. A crash before this re-processes the
+        // chunk on the next run; the delete_chunk_rows above keeps that clean.
         upsert(
-            &db,
-            &mut tables,
+            db,
+            tables,
             T_INGEST_STATE,
             sch::ingest_state_batch(&[sch::IngestStateRow {
                 recording: rec.name.clone(),
@@ -235,12 +275,12 @@ pub async fn ingest_recording(
         )
         .await?;
         summary.chunks_ingested += 1;
-        wrote_any = true;
     }
 
-    if wrote_any {
-        upsert_recording_catalog(&db, &mut tables, rec).await?;
-    }
+    // Always refresh the catalog row (delete-then-insert is idempotent), so a
+    // metadata-only manifest change (e.g. finalization setting ended_at_ns) is
+    // reflected even when no new chunk was ingested this run.
+    upsert_recording_catalog(db, tables, rec).await?;
     Ok(summary)
 }
 
@@ -257,10 +297,10 @@ async fn upsert_recording_catalog(
         recording: rec.name.clone(),
         machine_id: rec.machine_id.clone(),
         mode: format!("{:?}", rec.mode).to_lowercase(),
-        started_at_ns: rec.started_at_ns.min(i64::MAX as u64) as i64,
-        ended_at_ns: rec.ended_at_ns.map(|v| v.min(i64::MAX as u64) as i64),
-        duration_ns: rec.duration_ns.map(|v| v.min(i64::MAX as u64) as i64),
-        size_bytes: rec.size_bytes.min(i64::MAX as u64) as i64,
+        started_at_ns: sch::ns(rec.started_at_ns),
+        ended_at_ns: sch::ns_opt(rec.ended_at_ns),
+        duration_ns: sch::ns_opt(rec.duration_ns),
+        size_bytes: sch::ns(rec.size_bytes),
         num_chunks: rec.chunks.len() as i64,
         num_channels: rec.channels.len() as i64,
         topics: topics.join(","),
@@ -273,6 +313,36 @@ async fn upsert_recording_catalog(
             .map_err(lance)?;
     }
     upsert(db, tables, T_RECORDINGS, sch::recordings_batch(&[row])).await
+}
+
+/// Delete every row keyed to this `(recording, chunk_sha256)` from the data
+/// tables (frames, detections, and every per-dim embeddings table). Called before
+/// a chunk is (re)written so a crashed partial ingest can't leave duplicates.
+///
+/// The filter is scoped by recording too: two different recordings can seal
+/// byte-identical chunks (same messages → same sha256), so `chunk_sha256` alone
+/// is not a unique key and would delete another recording's rows.
+async fn delete_chunk_rows(
+    db: &lancedb::Connection,
+    tables: &BTreeSet<String>,
+    recording: &str,
+    chunk_sha256: &str,
+) -> Result<()> {
+    let filter = format!(
+        "recording = {} AND chunk_sha256 = {}",
+        sql_str(recording),
+        sql_str(chunk_sha256)
+    );
+    let targets: Vec<String> = tables
+        .iter()
+        .filter(|t| *t == T_FRAMES || *t == T_DETECTIONS || t.starts_with(T_EMBEDDINGS_PREFIX))
+        .cloned()
+        .collect();
+    for name in targets {
+        let tbl = db.open_table(&name).execute().await.map_err(lance)?;
+        tbl.delete(&filter).await.map_err(lance)?;
+    }
+    Ok(())
 }
 
 /// Append `batch` to `name`, creating the table from the batch if it doesn't
@@ -299,55 +369,33 @@ async fn upsert(
     Ok(())
 }
 
-/// Write embeddings, aligning to the table's fixed vector dimension. When the
-/// table already exists its dimension wins and mismatched rows are dropped; when
-/// it's new the first embedding's length sets the dimension. Returns
-/// `(written, dim_skipped)`.
+/// Write embeddings into per-dimension tables (`embeddings_{dim}`), so models
+/// with different vector dimensions coexist instead of the first-seen dimension
+/// winning and the rest being silently dropped. Returns the row count written.
 async fn write_embeddings(
     db: &lancedb::Connection,
     tables: &mut BTreeSet<String>,
     embs: &[sch::EmbeddingContext<'_>],
-) -> Result<(u64, u64)> {
-    let existing_dim = if tables.contains(T_EMBEDDINGS) {
-        let tbl = db.open_table(T_EMBEDDINGS).execute().await.map_err(lance)?;
-        embedding_dim(tbl.schema().await.map_err(lance)?.as_ref())
-    } else {
-        None
-    };
-    let dim = match existing_dim {
-        Some(d) => d,
-        None => match embs.first() {
-            Some(e) => e.emb.vector.len() as i32,
-            None => return Ok((0, 0)),
-        },
-    };
-    let (matching, skipped): (Vec<_>, Vec<_>) =
-        embs.iter().partition(|e| e.emb.vector.len() as i32 == dim);
-    if matching.is_empty() {
-        return Ok((0, skipped.len() as u64));
+) -> Result<u64> {
+    let mut by_dim: BTreeMap<i32, Vec<&sch::EmbeddingContext>> = BTreeMap::new();
+    for e in embs {
+        let dim = e.emb.vector.len() as i32;
+        if dim > 0 {
+            by_dim.entry(dim).or_default().push(e);
+        }
     }
-    // Re-borrow into owned contexts for the batch builder.
-    let rows: Vec<sch::EmbeddingContext> = matching
-        .into_iter()
-        .map(|e| sch::EmbeddingContext {
-            recording: e.recording,
-            topic: e.topic,
-            publish_time_ns: e.publish_time_ns,
-            emb: e.emb.clone(),
-        })
-        .collect();
-    let written = rows.len() as u64;
-    upsert(db, tables, T_EMBEDDINGS, sch::embeddings_batch(&rows, dim)).await?;
-    Ok((written, skipped.len() as u64))
-}
-
-/// The fixed vector dimension of the embeddings table, from its Arrow schema.
-fn embedding_dim(schema: &arrow_schema::Schema) -> Option<i32> {
-    let f = schema.field_with_name("vector").ok()?;
-    match f.data_type() {
-        DataType::FixedSizeList(_, n) => Some(*n),
-        _ => None,
+    let mut written = 0u64;
+    for (dim, rows) in by_dim {
+        upsert(
+            db,
+            tables,
+            &embeddings_table(dim),
+            sch::embeddings_batch(&rows, dim),
+        )
+        .await?;
+        written += rows.len() as u64;
     }
+    Ok(written)
 }
 
 /// SHA-256s of this recording's chunks already present in `ingest_state`.
@@ -390,53 +438,14 @@ async fn ingested_shas(
 
 // ---- per-chunk MCAP read ---------------------------------------------------
 
-/// One decoded MCAP message, with topic/encoding recovered from §4.5 metadata.
-struct ChunkMessage {
-    topic: String,
-    zenoh_encoding: String,
-    publish_time_ns: u64,
-    log_time_ns: u64,
-    data: Vec<u8>,
-}
-
-/// Read one chunk file's messages. Mirrors `replay::read_recording_messages` but
-/// per-chunk, so ingestion can attribute rows to a chunk for idempotency.
-fn read_chunk_messages(path: &Path) -> Result<Vec<ChunkMessage>> {
-    let bytes = std::fs::read(path).map_err(|e| IngestError::Io {
+/// Read one chunk file's messages, reusing [`replay::read_chunk_messages`] so the
+/// index recovers topic/encoding (§4.5) exactly as replay does and the two can't
+/// drift. `ReplayMessage` already carries topic/encoding/times/data.
+fn read_chunk_messages(path: &Path) -> Result<Vec<ReplayMessage>> {
+    replay::read_chunk_messages(path).map_err(|e| IngestError::Mcap {
         path: path.display().to_string(),
         detail: e.to_string(),
-    })?;
-    let stream = mcap::MessageStream::new(&bytes).map_err(|e| IngestError::Mcap {
-        path: path.display().to_string(),
-        detail: e.to_string(),
-    })?;
-    let mut out = Vec::new();
-    for msg in stream {
-        let msg = msg.map_err(|e| IngestError::Mcap {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        let topic = msg
-            .channel
-            .metadata
-            .get(META_ZENOH_TOPIC)
-            .cloned()
-            .unwrap_or_else(|| msg.channel.topic.clone());
-        let zenoh_encoding = msg
-            .channel
-            .metadata
-            .get(META_ZENOH_ENCODING)
-            .cloned()
-            .unwrap_or_else(|| msg.channel.message_encoding.clone());
-        out.push(ChunkMessage {
-            topic,
-            zenoh_encoding,
-            publish_time_ns: msg.publish_time,
-            log_time_ns: msg.log_time,
-            data: msg.data.into_owned(),
-        });
-    }
-    Ok(out)
+    })
 }
 
 // ---- query -----------------------------------------------------------------
@@ -456,8 +465,10 @@ pub struct QuerySpec {
 
 /// Run a detections query. Returns a JSON object:
 /// `{ "count": N, "recordings": [distinct names], "matches": [rows…] }`.
-/// A missing `detections` table (nothing ingested yet) yields an empty result,
-/// not an error.
+///
+/// `count` and `recordings` cover the FULL match set (so "every recording
+/// containing a person" is complete); `matches` is a `limit`-bounded sample of
+/// the detail rows. A missing `detections` table yields an empty result.
 pub async fn query_detections(index_dir: &Path, spec: &QuerySpec) -> Result<serde_json::Value> {
     if let Some(l) = &spec.label {
         safe_literal(l)?;
@@ -469,13 +480,7 @@ pub async fn query_detections(index_dir: &Path, spec: &QuerySpec) -> Result<serd
         .execute()
         .await
         .map_err(lance)?;
-    let tables: BTreeSet<String> = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(lance)?
-        .into_iter()
-        .collect();
+    let tables = table_set(&db).await?;
     if !tables.contains(T_DETECTIONS) {
         return Ok(serde_json::json!({ "count": 0, "recordings": [], "matches": [] }));
     }
@@ -490,12 +495,45 @@ pub async fn query_detections(index_dir: &Path, spec: &QuerySpec) -> Result<serd
     if let Some(t) = spec.since_ns {
         clauses.push(format!("publish_time_ns >= {t}"));
     }
+    let filter = (!clauses.is_empty()).then(|| clauses.join(" AND "));
     let limit = if spec.limit == 0 { 100 } else { spec.limit };
 
     let tbl = db.open_table(T_DETECTIONS).execute().await.map_err(lance)?;
+
+    // True total over the whole match set (not just the returned sample).
+    let count = tbl.count_rows(filter.clone()).await.map_err(lance)?;
+
+    // Distinct recordings over ALL matches — project just the `recording` column,
+    // no row limit, so the answer isn't truncated by `limit`.
+    let mut rq = tbl.query().select(Select::columns(&["recording"]));
+    if let Some(f) = &filter {
+        rq = rq.only_if(f.clone());
+    }
+    let rec_batches: Vec<RecordBatch> = rq
+        .execute()
+        .await
+        .map_err(lance)?
+        .try_collect()
+        .await
+        .map_err(lance)?;
+    let mut recordings: BTreeSet<String> = BTreeSet::new();
+    for b in &rec_batches {
+        if let Some(arr) = b
+            .column_by_name("recording")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        {
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    recordings.insert(arr.value(i).to_string());
+                }
+            }
+        }
+    }
+
+    // Bounded sample of the detail rows.
     let mut q = tbl.query().limit(limit);
-    if !clauses.is_empty() {
-        q = q.only_if(clauses.join(" AND "));
+    if let Some(f) = &filter {
+        q = q.only_if(f.clone());
     }
     let batches: Vec<RecordBatch> = q
         .execute()
@@ -505,22 +543,17 @@ pub async fn query_detections(index_dir: &Path, spec: &QuerySpec) -> Result<serd
         .await
         .map_err(lance)?;
 
-    let rows = batches_to_json(&batches);
-    let mut recordings: BTreeSet<String> = BTreeSet::new();
-    for r in &rows {
-        if let Some(v) = r.get("recording").and_then(|v| v.as_str()) {
-            recordings.insert(v.to_string());
-        }
-    }
     Ok(serde_json::json!({
-        "count": rows.len(),
+        "count": count,
         "recordings": recordings.into_iter().collect::<Vec<_>>(),
-        "matches": rows,
+        "matches": batches_to_json(&batches),
     }))
 }
 
-/// Nearest-neighbour search over the `embeddings` table. Returns rows (with the
-/// LanceDB `_distance` column) as JSON. A missing table yields an empty list.
+/// Nearest-neighbour search over the embeddings of the query vector's dimension
+/// (`embeddings_{dim}`). Returns rows (with the LanceDB `_distance` column) as
+/// JSON. If no embeddings of that dimension have been ingested, yields an empty
+/// list rather than an error.
 pub async fn vector_search(
     index_dir: &Path,
     vector: Vec<f32>,
@@ -530,25 +563,12 @@ pub async fn vector_search(
         .execute()
         .await
         .map_err(lance)?;
-    let tables: BTreeSet<String> = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(lance)?
-        .into_iter()
-        .collect();
-    if !tables.contains(T_EMBEDDINGS) {
+    let tables = table_set(&db).await?;
+    let name = embeddings_table(vector.len() as i32);
+    if !tables.contains(&name) {
         return Ok(Vec::new());
     }
-    let tbl = db.open_table(T_EMBEDDINGS).execute().await.map_err(lance)?;
-    if let Some(dim) = embedding_dim(tbl.schema().await.map_err(lance)?.as_ref()) {
-        if vector.len() as i32 != dim {
-            return Err(IngestError::VectorDim {
-                got: vector.len(),
-                want: dim as usize,
-            });
-        }
-    }
+    let tbl = db.open_table(&name).execute().await.map_err(lance)?;
     let limit = if limit == 0 { 10 } else { limit };
     let batches: Vec<RecordBatch> = tbl
         .vector_search(vector)
@@ -612,26 +632,27 @@ fn value_at(col: &dyn Array, row: usize) -> serde_json::Value {
         DataType::Float32 => col
             .as_any()
             .downcast_ref::<Float32Array>()
-            .and_then(|a| serde_json::Number::from_f64(a.value(row) as f64))
-            .map(Value::Number)
+            .map(|a| f32_to_json(a.value(row)))
             .unwrap_or(Value::Null),
         DataType::FixedSizeList(_, _) => {
             let list = col.as_fixed_size_list();
             let inner = list.value(row);
             match inner.as_any().downcast_ref::<Float32Array>() {
-                Some(a) => Value::Array(
-                    (0..a.len())
-                        .map(|i| {
-                            serde_json::Number::from_f64(a.value(i) as f64)
-                                .map(Value::Number)
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect(),
-                ),
+                Some(a) => Value::Array((0..a.len()).map(|i| f32_to_json(a.value(i))).collect()),
                 None => Value::Null,
             }
         }
         _ => Value::Null,
+    }
+}
+
+/// A finite float becomes a JSON number; NaN/±Inf become a distinguishable
+/// string (JSON has no non-finite numbers) so a corrupt stored value is never
+/// silently indistinguishable from a genuine missing/null cell.
+fn f32_to_json(v: f32) -> serde_json::Value {
+    match serde_json::Number::from_f64(v as f64) {
+        Some(n) => serde_json::Value::Number(n),
+        None => serde_json::Value::String(v.to_string()), // "NaN" / "inf" / "-inf"
     }
 }
 
@@ -907,9 +928,11 @@ mod tests {
         assert_eq!(top1[0]["recording"], "clip-y");
     }
 
-    /// A query vector of the wrong dimension is a clear error, not a panic.
+    /// A query vector whose dimension has no ingested embeddings returns an empty
+    /// result (its own per-dim table doesn't exist) rather than erroring — and a
+    /// matching-dim query still works, proving dims are isolated per table.
     #[tokio::test]
-    async fn vector_search_wrong_dim_errors() {
+    async fn vector_search_isolates_by_dimension() {
         let tmp = tempfile::tempdir().unwrap();
         let index = tmp.path().join("index");
         let dir = tmp.path().join("recordings").join("clip-4d");
@@ -924,11 +947,51 @@ mod tests {
         );
         ingest_recording(&index, &dir, &rec).await.unwrap();
 
-        let err = vector_search(&index, vec![1.0, 0.0, 0.0], 5).await;
-        assert!(matches!(
-            err,
-            Err(IngestError::VectorDim { got: 3, want: 4 })
-        ));
+        // No 3-d embeddings exist → empty, not an error.
+        let none = vector_search(&index, vec![1.0, 0.0, 0.0], 5).await.unwrap();
+        assert!(none.is_empty());
+        // The matching 4-d query still finds the embedding.
+        let hit = vector_search(&index, vec![1.0, 0.0, 0.0, 0.0], 5)
+            .await
+            .unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0]["recording"], "clip-4d");
+    }
+
+    /// Two models of different dimensions coexist — neither is silently dropped.
+    #[tokio::test]
+    async fn embeddings_of_different_dims_coexist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        let a = tmp.path().join("recordings").join("clip-a");
+        let rec_a = seal(
+            &a,
+            "clip-a",
+            &[emb_sample("cam_a/embeddings", &[1.0, 0.0, 0.0, 0.0], 1_000)],
+        );
+        let s_a = ingest_recording(&index, &a, &rec_a).await.unwrap();
+        assert_eq!(s_a.embeddings, 1);
+
+        let b = tmp.path().join("recordings").join("clip-b");
+        let rec_b = seal(
+            &b,
+            "clip-b",
+            &[emb_sample("cam_b/embeddings", &[0.0, 1.0, 0.0], 1_000)], // 3-d
+        );
+        let s_b = ingest_recording(&index, &b, &rec_b).await.unwrap();
+        assert_eq!(s_b.embeddings, 1, "3-d embedding is not dropped");
+
+        // Each dimension is retrievable from its own table.
+        assert_eq!(
+            vector_search(&index, vec![1.0, 0.0, 0.0, 0.0], 5)
+                .await
+                .unwrap()[0]["recording"],
+            "clip-a"
+        );
+        assert_eq!(
+            vector_search(&index, vec![0.0, 1.0, 0.0], 5).await.unwrap()[0]["recording"],
+            "clip-b"
+        );
     }
 
     /// Detection query honours the recording and since_ns filters.
@@ -988,6 +1051,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recent["count"], 2);
+    }
+
+    /// `count` and the `recordings` set cover the FULL match set even when the
+    /// `matches` sample is capped by `limit` (the "every recording containing a
+    /// person" answer must not be truncated).
+    #[tokio::test]
+    async fn query_recordings_not_truncated_by_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        for (i, name) in ["clip-a", "clip-b", "clip-c"].iter().enumerate() {
+            let dir = tmp.path().join("recordings").join(name);
+            let t = 1_000 + (i as u64 + 1) * 1_000;
+            let rec = seal(
+                &dir,
+                name,
+                &[det_sample("cam/detections", "person", 0.9, t)],
+            );
+            ingest_recording(&index, &dir, &rec).await.unwrap();
+        }
+        let q = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                limit: 1, // sample only one detail row…
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(q["count"], 3, "true total, not the sample size");
+        assert_eq!(
+            q["recordings"].as_array().unwrap().len(),
+            3,
+            "all three recordings surfaced despite limit=1"
+        );
+        assert_eq!(
+            q["matches"].as_array().unwrap().len(),
+            1,
+            "sample bounded by limit"
+        );
     }
 
     /// `ingest_all` walks a recordings root and indexes every recording; a label

@@ -83,9 +83,6 @@ pub fn classify(topic: &str, zenoh_encoding: &str) -> ChannelClass {
     let is_cbor = enc.contains("cbor");
     let t = topic.to_ascii_lowercase();
 
-    if is_json && (t.contains("detect") || t.contains("detection")) {
-        return ChannelClass::Detections;
-    }
     if is_cbor && (t.contains("embed") || t.contains("embedding")) {
         return ChannelClass::Embedding;
     }
@@ -94,8 +91,9 @@ pub fn classify(topic: &str, zenoh_encoding: &str) -> ChannelClass {
         return ChannelClass::CameraFrame;
     }
     if is_json {
-        // A JSON channel that isn't obviously detections — try detections decode
-        // anyway (topic naming is only a hint), else Other.
+        // Any JSON channel is tried as detections (topic naming is only a hint);
+        // a payload that isn't a `{detections:[…]}` object decodes to `None` and
+        // the caller falls back to `Other`.
         return ChannelClass::Detections;
     }
     ChannelClass::Other
@@ -129,12 +127,14 @@ fn cbor_byte_len(v: &ciborium::value::Value) -> Option<i64> {
     }
 }
 
-/// Decode a camera-frame CBOR payload into a [`FrameRef`]. Returns `None` if the
-/// payload isn't a CBOR image map (missing both dimensions and data).
+/// Decode a camera-frame CBOR payload into a [`FrameRef`]. Returns `None` unless
+/// the payload is a CBOR map carrying both `width` and `height`.
 pub fn decode_frame(payload: &[u8]) -> Option<FrameRef> {
     let f: CborFrame = ciborium::from_reader(payload).ok()?;
-    // Require at least dimensions or a data field to accept this as a frame.
-    if f.width.is_none() && f.height.is_none() && f.data.is_none() {
+    // Require BOTH image dimensions to accept this as a camera frame. A generic
+    // CBOR map that merely happens to carry a `data` field (some unrelated node's
+    // payload) must not be mis-indexed as a zero-dimension frame.
+    if f.width.is_none() || f.height.is_none() {
         return None;
     }
     let byte_size = f.data.as_ref().and_then(cbor_byte_len).unwrap_or(0);

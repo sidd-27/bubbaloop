@@ -24,9 +24,16 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::decode::{Detection, Embedding, FrameRef};
 
-/// Saturating `u64`-ns → `i64`-ns for Arrow storage.
-fn ns(v: u64) -> i64 {
+/// Saturating `u64`-ns → `i64`-ns for Arrow storage. Shared so every timestamp
+/// (columns here and the catalog casts in the driver) clamps identically rather
+/// than one copy silently wrapping negative past `i64::MAX`.
+pub(super) fn ns(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64
+}
+
+/// [`ns`] over an optional timestamp.
+pub(super) fn ns_opt(v: Option<u64>) -> Option<i64> {
+    v.map(ns)
 }
 
 // ---- recordings ------------------------------------------------------------
@@ -113,17 +120,20 @@ pub fn frames_schema() -> SchemaRef {
         Field::new("format", DataType::Utf8, false),
         Field::new("byte_size", DataType::Int64, false),
         Field::new("chunk_name", DataType::Utf8, false),
+        Field::new("chunk_sha256", DataType::Utf8, false),
     ]))
 }
 
 /// A frame reference plus the join context (recording/topic/times/chunk) the
-/// decoder doesn't carry.
+/// decoder doesn't carry. `chunk_sha256` keys the row to its source chunk so a
+/// re-ingested chunk can delete its own prior rows first (idempotency).
 pub struct FrameContext<'a> {
     pub recording: &'a str,
     pub topic: &'a str,
     pub publish_time_ns: u64,
     pub log_time_ns: u64,
     pub chunk_name: &'a str,
+    pub chunk_sha256: &'a str,
     pub frame: FrameRef,
 }
 
@@ -157,6 +167,9 @@ pub fn frames_batch(rows: &[FrameContext<'_>]) -> RecordBatch {
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.chunk_name),
         )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.chunk_sha256),
+        )),
     ];
     RecordBatch::try_new(frames_schema(), cols).expect("frames batch")
 }
@@ -175,6 +188,7 @@ pub fn detections_schema() -> SchemaRef {
         Field::new("y", DataType::Float32, false),
         Field::new("w", DataType::Float32, false),
         Field::new("h", DataType::Float32, false),
+        Field::new("chunk_sha256", DataType::Utf8, false),
     ]))
 }
 
@@ -183,6 +197,7 @@ pub struct DetectionContext<'a> {
     pub topic: &'a str,
     pub publish_time_ns: u64,
     pub log_time_ns: u64,
+    pub chunk_sha256: &'a str,
     pub det: Detection,
 }
 
@@ -208,20 +223,25 @@ pub fn detections_batch(rows: &[DetectionContext<'_>]) -> RecordBatch {
         Arc::new(Float32Array::from_iter_values(rows.iter().map(|r| r.det.y))),
         Arc::new(Float32Array::from_iter_values(rows.iter().map(|r| r.det.w))),
         Arc::new(Float32Array::from_iter_values(rows.iter().map(|r| r.det.h))),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.chunk_sha256),
+        )),
     ];
     RecordBatch::try_new(detections_schema(), cols).expect("detections batch")
 }
 
 // ---- embeddings ------------------------------------------------------------
 
-/// Embeddings carry a fixed-size vector column; the dimension is discovered from
-/// the data at ingest time and fixed for the table's lifetime.
+/// Embeddings carry a fixed-size vector column. The driver stores each dimension
+/// in its own table (`embeddings_{dim}`), so `dim` is a property of the table, not
+/// a global first-writer-wins value.
 pub fn embeddings_schema(dim: i32) -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("recording", DataType::Utf8, false),
         Field::new("topic", DataType::Utf8, false),
         Field::new("publish_time_ns", DataType::Int64, false),
         Field::new("seq", DataType::Int64, true),
+        Field::new("chunk_sha256", DataType::Utf8, false),
         Field::new(
             "vector",
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
@@ -234,12 +254,13 @@ pub struct EmbeddingContext<'a> {
     pub recording: &'a str,
     pub topic: &'a str,
     pub publish_time_ns: u64,
+    pub chunk_sha256: &'a str,
     pub emb: Embedding,
 }
 
-/// Build an embeddings batch. All rows MUST share `dim` (the caller filters
-/// mismatched dims out first).
-pub fn embeddings_batch(rows: &[EmbeddingContext<'_>], dim: i32) -> RecordBatch {
+/// Build an embeddings batch from borrowed rows (no vector clone). All rows MUST
+/// share `dim` (the caller groups by dimension first).
+pub fn embeddings_batch(rows: &[&EmbeddingContext<'_>], dim: i32) -> RecordBatch {
     let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
         rows.iter()
             .map(|r| Some(r.emb.vector.iter().map(|f| Some(*f)).collect::<Vec<_>>())),
@@ -255,6 +276,9 @@ pub fn embeddings_batch(rows: &[EmbeddingContext<'_>], dim: i32) -> RecordBatch 
         )),
         Arc::new(Int64Array::from(
             rows.iter().map(|r| r.emb.seq).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.chunk_sha256),
         )),
         Arc::new(vectors),
     ];

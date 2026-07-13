@@ -275,21 +275,13 @@ async fn run_ingest(args: IngestArgs) -> Result<()> {
         let rec = manifest::load_dir(&dir)?;
         let s = ingest::ingest_recording(&index_dir, &dir, &rec).await?;
         log::info!(
-            "ingested {}: +{} chunks ({} skipped) — {} frames, {} detections, {} embeddings{}",
+            "ingested {}: +{} chunks ({} skipped) — {} frames, {} detections, {} embeddings",
             s.recording,
             s.chunks_ingested,
             s.chunks_skipped,
             s.frames,
             s.detections,
             s.embeddings,
-            if s.embeddings_dim_skipped > 0 {
-                format!(
-                    " ({} embeddings dropped: dim mismatch)",
-                    s.embeddings_dim_skipped
-                )
-            } else {
-                String::new()
-            }
         );
     }
     Ok(())

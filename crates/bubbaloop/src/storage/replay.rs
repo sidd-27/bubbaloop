@@ -259,40 +259,49 @@ pub fn read_recording_messages(
     let chunks_dir = recording_dir.join("chunks");
     let mut out = Vec::new();
     for chunk in &recording.chunks {
-        let path = chunks_dir.join(&chunk.name);
-        let bytes = std::fs::read(&path).map_err(|e| ReplayError::Io {
+        out.extend(read_chunk_messages(&chunks_dir.join(&chunk.name))?);
+    }
+    Ok(out)
+}
+
+/// Read one MCAP chunk file into [`ReplayMessage`]s, recovering topic/encoding
+/// from §4.5 metadata (with the legacy fallbacks). Shared with the LanceDB
+/// ingest path ([`crate::storage::ingest`]) so both views of a chunk recover
+/// topic/encoding identically and can never drift.
+pub(crate) fn read_chunk_messages(path: &Path) -> Result<Vec<ReplayMessage>, ReplayError> {
+    let bytes = std::fs::read(path).map_err(|e| ReplayError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let stream = mcap::MessageStream::new(&bytes).map_err(|e| ReplayError::Mcap {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let mut out = Vec::new();
+    for msg in stream {
+        let msg = msg.map_err(|e| ReplayError::Mcap {
             path: path.display().to_string(),
             detail: e.to_string(),
         })?;
-        let stream = mcap::MessageStream::new(&bytes).map_err(|e| ReplayError::Mcap {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        for msg in stream {
-            let msg = msg.map_err(|e| ReplayError::Mcap {
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            })?;
-            let topic = msg
-                .channel
-                .metadata
-                .get(META_ZENOH_TOPIC)
-                .cloned()
-                .unwrap_or_else(|| msg.channel.topic.clone());
-            let zenoh_encoding = msg
-                .channel
-                .metadata
-                .get(META_ZENOH_ENCODING)
-                .cloned()
-                .unwrap_or_else(|| msg.channel.message_encoding.clone());
-            out.push(ReplayMessage {
-                topic,
-                zenoh_encoding,
-                publish_time_ns: msg.publish_time,
-                log_time_ns: msg.log_time,
-                data: msg.data.into_owned(),
-            });
-        }
+        let topic = msg
+            .channel
+            .metadata
+            .get(META_ZENOH_TOPIC)
+            .cloned()
+            .unwrap_or_else(|| msg.channel.topic.clone());
+        let zenoh_encoding = msg
+            .channel
+            .metadata
+            .get(META_ZENOH_ENCODING)
+            .cloned()
+            .unwrap_or_else(|| msg.channel.message_encoding.clone());
+        out.push(ReplayMessage {
+            topic,
+            zenoh_encoding,
+            publish_time_ns: msg.publish_time,
+            log_time_ns: msg.log_time,
+            data: msg.data.into_owned(),
+        });
     }
     Ok(out)
 }
