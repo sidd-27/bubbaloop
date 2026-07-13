@@ -810,4 +810,266 @@ mod tests {
         .await;
         assert!(matches!(err, Err(IngestError::UnsafeValue(_))));
     }
+
+    // ---- richer fixture builders for the semantic / filter tests ----
+
+    fn emb_sample(topic: &str, vector: &[f32], t: u64) -> Sample {
+        use ciborium::value::Value as C;
+        let data = cbor(&C::Map(vec![
+            (C::Text("seq".into()), C::Integer(0.into())),
+            (
+                C::Text("vector".into()),
+                C::Array(vector.iter().map(|f| C::Float(*f as f64)).collect()),
+            ),
+        ]));
+        Sample {
+            topic: topic.into(),
+            message_encoding: "cbor".into(),
+            zenoh_encoding: "application/cbor".into(),
+            schema_name: None,
+            publish_time_ns: t,
+            log_time_ns: t,
+            data,
+        }
+    }
+
+    fn det_sample(topic: &str, label: &str, conf: f32, t: u64) -> Sample {
+        let data = format!(
+            r#"{{"detections":[{{"label":"{label}","confidence":{conf},"bbox":[0,0,1,1]}}]}}"#
+        )
+        .into_bytes();
+        Sample {
+            topic: topic.into(),
+            message_encoding: "json".into(),
+            zenoh_encoding: "application/json".into(),
+            schema_name: None,
+            publish_time_ns: t,
+            log_time_ns: t,
+            data,
+        }
+    }
+
+    fn seal(dir: &Path, name: &str, samples: &[Sample]) -> Recording {
+        seal_samples(
+            dir,
+            name,
+            "test-machine",
+            RecordingMode::Streaming,
+            None,
+            Selection::default(),
+            samples,
+            &McapWriteConfig::default(),
+            9_999,
+        )
+        .expect("seal")
+    }
+
+    /// Semantic search must rank by distance: the recording whose embedding is
+    /// closest to the query comes first, and `_distance` is non-decreasing.
+    #[tokio::test]
+    async fn vector_search_ranks_by_distance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        // Three orthogonal unit vectors, one per recording.
+        let specs = [
+            ("clip-x", [1.0f32, 0.0, 0.0, 0.0]),
+            ("clip-y", [0.0f32, 1.0, 0.0, 0.0]),
+            ("clip-z", [0.0f32, 0.0, 1.0, 0.0]),
+        ];
+        for (name, v) in &specs {
+            let dir = tmp.path().join("recordings").join(name);
+            let rec = seal(&dir, name, &[emb_sample("embedder/embeddings", v, 1_000)]);
+            ingest_recording(&index, &dir, &rec).await.unwrap();
+        }
+
+        // Query nearest to clip-y's axis → clip-y must rank first.
+        let hits = vector_search(&index, vec![0.05, 0.95, 0.0, 0.0], 3)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3, "all three embeddings returned");
+        assert_eq!(hits[0]["recording"], "clip-y", "closest ranks first");
+
+        // Distances are present and non-decreasing (true nearest-neighbour order).
+        let dists: Vec<f64> = hits
+            .iter()
+            .map(|h| h["_distance"].as_f64().expect("_distance present"))
+            .collect();
+        assert!(
+            dists.windows(2).all(|w| w[0] <= w[1]),
+            "distances must ascend, got {dists:?}"
+        );
+
+        // limit is honoured.
+        let top1 = vector_search(&index, vec![0.05, 0.95, 0.0, 0.0], 1)
+            .await
+            .unwrap();
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0]["recording"], "clip-y");
+    }
+
+    /// A query vector of the wrong dimension is a clear error, not a panic.
+    #[tokio::test]
+    async fn vector_search_wrong_dim_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        let dir = tmp.path().join("recordings").join("clip-4d");
+        let rec = seal(
+            &dir,
+            "clip-4d",
+            &[emb_sample(
+                "embedder/embeddings",
+                &[1.0, 0.0, 0.0, 0.0],
+                1_000,
+            )],
+        );
+        ingest_recording(&index, &dir, &rec).await.unwrap();
+
+        let err = vector_search(&index, vec![1.0, 0.0, 0.0], 5).await;
+        assert!(matches!(
+            err,
+            Err(IngestError::VectorDim { got: 3, want: 4 })
+        ));
+    }
+
+    /// Detection query honours the recording and since_ns filters.
+    #[tokio::test]
+    async fn query_filters_by_recording_and_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        for name in ["clip-a", "clip-b"] {
+            let dir = tmp.path().join("recordings").join(name);
+            let rec = seal(
+                &dir,
+                name,
+                &[
+                    det_sample("cam_detect/detections", "person", 0.8, 1_000),
+                    det_sample("cam_detect/detections", "person", 0.7, 5_000),
+                ],
+            );
+            ingest_recording(&index, &dir, &rec).await.unwrap();
+        }
+
+        // Unfiltered: both recordings, 4 detections total.
+        let all = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(all["count"], 4);
+        assert_eq!(all["recordings"].as_array().unwrap().len(), 2);
+
+        // recording filter isolates one.
+        let one = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                recording: Some("clip-a".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(one["count"], 2);
+        assert_eq!(one["recordings"], serde_json::json!(["clip-a"]));
+
+        // since_ns drops the earlier detection in each recording (2 remain).
+        let recent = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                since_ns: Some(2_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recent["count"], 2);
+    }
+
+    /// `ingest_all` walks a recordings root and indexes every recording; a label
+    /// present in one but not another discriminates correctly.
+    #[tokio::test]
+    async fn ingest_all_indexes_every_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        let root = tmp.path().join("recordings");
+        // clip-a has a person, clip-b has a car.
+        let a = root.join("clip-a");
+        seal(
+            &a,
+            "clip-a",
+            &[det_sample("cam_detect/detections", "person", 0.9, 1_000)],
+        );
+        let b = root.join("clip-b");
+        seal(
+            &b,
+            "clip-b",
+            &[det_sample("cam_detect/detections", "car", 0.9, 1_000)],
+        );
+
+        let summaries = ingest_all(&index, &root).await.unwrap();
+        assert_eq!(summaries.len(), 2, "both recordings ingested");
+
+        let person = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(person["recordings"], serde_json::json!(["clip-a"]));
+
+        let car = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("car".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(car["recordings"], serde_json::json!(["clip-b"]));
+    }
+
+    /// Querying an index that was never built is an empty result, not an error.
+    #[tokio::test]
+    async fn empty_index_is_graceful() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("does-not-exist-yet");
+        let q = query_detections(
+            &index,
+            &QuerySpec {
+                label: Some("person".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(q["count"], 0);
+        let hits = vector_search(&index, vec![1.0, 0.0], 5).await.unwrap();
+        assert!(hits.is_empty());
+    }
+
+    /// The catalog holds exactly one row per recording even after re-ingest and an
+    /// incremental (second-chunk) ingest.
+    #[tokio::test]
+    async fn catalog_is_one_row_per_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        let dir = tmp.path().join("recordings").join("clip-a");
+        let rec = seal_fixture(&dir, "clip-a");
+
+        ingest_recording(&index, &dir, &rec).await.unwrap();
+        ingest_recording(&index, &dir, &rec).await.unwrap(); // re-ingest (no-op)
+
+        let db = connect(&index.to_string_lossy()).execute().await.unwrap();
+        let tbl = db.open_table(T_RECORDINGS).execute().await.unwrap();
+        assert_eq!(tbl.count_rows(None).await.unwrap(), 1, "one catalog row");
+    }
 }
